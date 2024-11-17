@@ -263,19 +263,31 @@ func growslice(oldPtr unsafe.Pointer, newLen, oldCap, num int, et *_type) slice 
 	return slice{p, newLen, newcap}
 }
 
+// zzkcode
+//  1. 对于小切片，频繁扩容的开销较大，采用倍增可以减少扩容次数（此时的倍增不会造成太大的内存浪费，相较之下频繁扩容对性能影响更大）。
+//  2. 对于大切片，倍增会导致内存浪费，采用渐进增长可以节省内存（此时再去倍增很容里浪费内存）。
+//  3. 使用特定的增长公式，使得增长率从 2 倍平滑过渡到 1.25 倍，避免增长率的突然变化。
+//
 // nextslicecap computes the next appropriate slice length.
 func nextslicecap(newLen, oldCap int) int {
 	newcap := oldCap
 	doublecap := newcap + newcap
+	// zzkcode
+	//	超大容量策略：如果新需要的长度 newLen 大于当前容量的两倍 doublecap，说明增长需求很大，直接将新容量设为 newLen。
 	if newLen > doublecap {
 		return newLen
 	}
 
 	const threshold = 256
+	// zzkcode
+	//	小容量的倍增策略：如果当前容量小于阈值，采用简单的倍增策略，将新容量设为 doublecap，即当前容量的两倍。
 	if oldCap < threshold {
 		return doublecap
 	}
 	for {
+		// zzkcode
+		//	采用渐进增长的策略，增长率从接近 2 倍逐渐过渡到 1.25 倍，随着 newcap 的增大，threshold 的影响逐渐减小，增长率趋近于 25%。
+		//
 		// Transition from growing 2x for small slices
 		// to growing 1.25x for large slices. This formula
 		// gives a smooth-ish transition between the two.

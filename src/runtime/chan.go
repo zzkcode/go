@@ -92,16 +92,22 @@ func makechan(t *chantype, size int) *hchan {
 	var c *hchan
 	switch {
 	case mem == 0:
+		// zzkcode: 如果 mem 为 0，说明队列或元素大小为零，直接分配 hchan 结构的内存，并将 buf 指针指向 c.buf（用于竞争检测）。
 		// Queue or element size is zero.
 		c = (*hchan)(mallocgc(hchanSize, nil, true))
 		// Race detector uses this location for synchronization.
 		c.buf = c.raceaddr()
 	case elem.PtrBytes == 0:
+		// zzkcode: 分配一块连续的内存，其中包括 hchan 结构和缓冲区的大小。
+		// 由于元素不包含指针，GC 不需要扫描和跟踪缓冲区内的指针，这样可以减少 GC 的负担，提高性能（传入 mallocgc 的第二个参数为 nil 来控制）。
+		// chan struct{} 会走这个逻辑，因为没有指针
 		// Elements do not contain pointers.
 		// Allocate hchan and buf in one call.
 		c = (*hchan)(mallocgc(hchanSize+mem, nil, true))
 		c.buf = add(unsafe.Pointer(c), hchanSize)
 	default:
+		// zzkcode: 如果元素包含指针，这意味着元素的数据结构中包含指向其他对象的引用。在这种情况下，需要分别分配 hchan 结构和缓冲区的内存。
+		// 由于元素包含指针，GC 需要扫描和跟踪缓冲区内的指针，以便正确地管理内存。这就是为什么要分开分配内存，并传入类型信息以帮助 GC 识别指针位置。
 		// Elements contain pointers.
 		c = new(hchan)
 		c.buf = mallocgc(mem, elem, true)
@@ -158,10 +164,15 @@ func chansend1(c *hchan, elem unsafe.Pointer) {
  * the operation; we'll see that it's now closed.
  */
 func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
+	// zzkcode: nil channel 的场景
+	// 对 nil channel 的 send/recv 行为理解：因为 channel 是指针，所以可以为 nil，所以也就要为 send 和 recv 的行为进行定义
 	if c == nil {
 		if !block {
 			return false
 		}
+		// zzkcode: 往 nil channel send 会阻塞
+		// > If the channel is nil then the sender and receiver have no reference to each other;
+		// > they are both blocked waiting on independent channels and will never unblock.
 		gopark(nil, nil, waitReasonChanSendNilChan, traceBlockForever, 2)
 		throw("unreachable")
 	}
@@ -174,6 +185,7 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 		racereadpc(c.raceaddr(), callerpc, abi.FuncPCABIInternal(chansend))
 	}
 
+	// zzkcode: TODO
 	// Fast path: check for failed non-blocking operation without acquiring the lock.
 	//
 	// After observing that the channel is not closed, we observe that the channel is
@@ -199,14 +211,17 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 		t0 = cputicks()
 	}
 
+	// zzkcode: platform specific，Linux 是 lock_futex
 	lock(&c.lock)
 
 	if c.closed != 0 {
+		// zzkcode: 为什么往 closed channel 发送需要 panic？因为接收方已经收不到了，这时候再发送可能是一个永远丢失的状态
 		unlock(&c.lock)
 		panic(plainError("send on closed channel"))
 	}
 
 	if sg := c.recvq.dequeue(); sg != nil {
+		// zzkcode: 有接收方在等，直接将值传递过去
 		// Found a waiting receiver. We pass the value we want to send
 		// directly to the receiver, bypassing the channel buffer (if any).
 		send(c, sg, ep, func() { unlock(&c.lock) }, 3)
@@ -214,6 +229,7 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 	}
 
 	if c.qcount < c.dataqsiz {
+		// zzkcode: buffer 还有空间，发送
 		// Space is available in the channel buffer. Enqueue the element to send.
 		qp := chanbuf(c, c.sendx)
 		if raceenabled {
@@ -234,6 +250,7 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 		return false
 	}
 
+	// zzkcode: 目前无法 send，加入 sendq 并 park goroutine 等待
 	// Block on the channel. Some receiver will complete our operation for us.
 	gp := getg()
 	mysg := acquireSudog()
@@ -799,6 +816,8 @@ func (q *waitq) dequeue() *sudog {
 	}
 }
 
+// zzkcode: 之前取 race 地址的时候都是用的 unsafe.Pointer(c)，而 len/cap 对应变量的地址就在 c 的头部，
+// see https://go-review.googlesource.com/c/go/+/135698
 func (c *hchan) raceaddr() unsafe.Pointer {
 	// Treat read-like and write-like operations on the channel to
 	// happen at this address. Avoid using the address of qcount

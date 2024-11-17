@@ -774,6 +774,7 @@ func schedinit() {
 		gp.racectx, raceprocctx0 = raceinit()
 	}
 
+	// zzkcode: 限制 M 最大数量为 10000
 	sched.maxmcount = 10000
 
 	// The world starts stopped.
@@ -2111,9 +2112,12 @@ func allocm(pp *p, fn func(), id int64) *m {
 
 	// In case of cgo or Solaris or illumos or Darwin, pthread_create will make us a stack.
 	// Windows and Plan 9 will layout sched stack on OS stack.
+	// zzkcode: 分配 g0 的 stack
 	if iscgo || mStackIsSystemAllocated() {
+		// zzkcode: TODO: 如果是 cgo 或者其他一些 case，
 		mp.g0 = malg(-1)
 	} else {
+		// zzkcode: 正常分配 16 KB（之前是 8 KB，因为 PGO 的原因扩大了）
 		mp.g0 = malg(16384 * sys.StackGuardMultiplier)
 	}
 	mp.g0.m = mp
@@ -4889,6 +4893,7 @@ func newproc(fn *funcval) {
 // Create a new g in state _Grunnable, starting at fn. callerpc is the
 // address of the go statement that created this. The caller is responsible
 // for adding the new g to the scheduler.
+// zzkcode: 参数 callergp & callerpc 都是用来 trace 当前新建的这个 goroutine 的 parent 信息的
 func newproc1(fn *funcval, callergp *g, callerpc uintptr) *g {
 	if fn == nil {
 		fatal("go of nil func value")
@@ -4896,6 +4901,7 @@ func newproc1(fn *funcval, callergp *g, callerpc uintptr) *g {
 
 	mp := acquirem() // disable preemption because we hold M and P in local vars.
 	pp := mp.p.ptr()
+	// zzkcode: 优先从 gFree list 获取 goroutine
 	newg := gfget(pp)
 	if newg == nil {
 		newg = malg(stackMin)
@@ -4926,6 +4932,7 @@ func newproc1(fn *funcval, callergp *g, callerpc uintptr) *g {
 	memclrNoHeapPointers(unsafe.Pointer(&newg.sched), unsafe.Sizeof(newg.sched))
 	newg.sched.sp = sp
 	newg.stktopsp = sp
+	// zzkcode: 在栈底嵌入 goexit
 	newg.sched.pc = abi.FuncPCABI0(goexit) + sys.PCQuantum // +PCQuantum so that previous instruction is in same function
 	newg.sched.g = guintptr(unsafe.Pointer(newg))
 	gostartcallfn(&newg.sched, fn)
@@ -4958,6 +4965,7 @@ func newproc1(fn *funcval, callergp *g, callerpc uintptr) *g {
 
 	// Get a goid and switch to runnable. Make all this atomic to the tracer.
 	trace := traceAcquire()
+	// zzkcode: _Gdead to _Grunnable, ready to go
 	casgstatus(newg, _Gdead, _Grunnable)
 	if pp.goidcache == pp.goidcacheend {
 		// Sched.goidgen is the last allocated id,
@@ -5072,6 +5080,7 @@ func gfput(pp *p, gp *g) {
 func gfget(pp *p) *g {
 retry:
 	if pp.gFree.empty() && (!sched.gFree.stack.empty() || !sched.gFree.noStack.empty()) {
+		// zzkcode: proc 上的 gFree 是空的，从 sched 上全局 gFree 的 stack/noStack 拿一些 g 过来
 		lock(&sched.gFree.lock)
 		// Move a batch of free Gs to the P.
 		for pp.gFree.n < 32 {

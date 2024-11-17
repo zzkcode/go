@@ -406,6 +406,8 @@ TEXT runtime·gogo(SB), NOSPLIT, $0-8
 	MOVQ	0(DX), CX		// make sure g != nil
 	JMP	gogo<>(SB)
 
+// zzkcode: gobuf_pc、gobuf_sp 等形式的写法，实际上是对结构体字段的引用。
+//	在 Go 汇编中，通过结构体基址寄存器（这里是 BX）加上字段的偏移量来访问具体的字段。
 TEXT gogo<>(SB), NOSPLIT, $0
 	get_tls(CX)
 	MOVQ	DX, g(CX)
@@ -419,6 +421,7 @@ TEXT gogo<>(SB), NOSPLIT, $0
 	MOVQ	$0, gobuf_ctxt(BX)
 	MOVQ	$0, gobuf_bp(BX)
 	MOVQ	gobuf_pc(BX), BX
+	// zzkcode: jump 到 pc 处执行
 	JMP	BX
 
 // func mcall(fn func(*g))

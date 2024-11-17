@@ -103,6 +103,7 @@ func getproccount() int32 {
 	// buffers, but we don't have a dynamic memory allocator at the
 	// moment, so that's a bit tricky and seems like overkill.
 	const maxCPUs = 64 * 1024
+	// zzkcode: 动态内存分配器还未初始化，因此直接在栈上分配了一个大的缓冲区来处理 CPU 亲和性掩码
 	var buf [maxCPUs / 8]byte
 	r := sched_getaffinity(0, unsafe.Sizeof(buf), &buf[0])
 	if r < 0 {
@@ -110,6 +111,7 @@ func getproccount() int32 {
 	}
 	n := int32(0)
 	for _, v := range buf[:r] {
+		// zzkcode: 遍历 buf 中有效数据的每个字节（buf[:r]），并检查每个字节中的每一位。如果该位为 1，表示相应的 CPU 是可用的，因此 n 增加。
 		for v != 0 {
 			n += int32(v & 1)
 			v >>= 1
