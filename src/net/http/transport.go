@@ -309,6 +309,12 @@ type Transport struct {
 	// If ForceAttemptHTTP2 is true, or if TLSNextProto contains an "h2" entry,
 	// the default is HTTP/1 and HTTP/2.
 	Protocols *Protocols
+
+	// debugConnsPerHostTotal is a debug-only counter tracking the total number
+	// of occupied host slots (sum over connsPerHost map). It is adjusted via
+	// atomic operations whenever connsPerHost increments or decrements, and
+	// printed for troubleshooting purposes.
+	debugConnsPerHostTotal int64
 }
 
 func (t *Transport) writeBufferSize() int {
@@ -578,6 +584,11 @@ func validateHeaders(hdrs Header) string {
 	return ""
 }
 
+// only for debug
+func init() {
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+}
+
 // roundTrip implements a RoundTripper over HTTP.
 func (t *Transport) roundTrip(req *Request) (_ *Response, err error) {
 	t.nextProtoOnce.Do(t.onceSetNextProtoDefaults)
@@ -711,6 +722,12 @@ func (t *Transport) roundTrip(req *Request) (_ *Response, err error) {
 		// Failed. Clean up and determine whether to retry.
 		if http2isNoCachedConnError(err) {
 			if t.removeIdleConn(pconn) {
+				// Log full backtrace in a single line for source attribution.
+				// stk := strings.TrimSpace(string(debug.Stack()))
+				// stk = strings.ReplaceAll(stk, "\n", " | ")
+				// stk = strings.ReplaceAll(stk, "\t", " ")
+				// log.Printf("removeIdleConn true - pconn=%p id=%d cacheKey=%s stack=%s\n", pconn, pconn.debugID, pconn.cacheKey.String(), stk)
+				log.Printf("removeIdleConn true - pconn=%p id=%d cacheKey=%s\n", pconn, pconn.debugID, pconn.cacheKey.String())
 				t.decConnsPerHost(pconn.cacheKey)
 			}
 		} else if !pconn.shouldRetryRequest(req, err) {
@@ -1120,6 +1137,12 @@ func (t *Transport) tryPutIdleConn(pconn *persistConn) error {
 			log.Fatalf("dup idle pconn %p in freelist", pconn)
 		}
 	}
+	// Log full backtrace in a single line for source attribution.
+	// stk := strings.TrimSpace(string(debug.Stack()))
+	// stk = strings.ReplaceAll(stk, "\n", " | ")
+	// stk = strings.ReplaceAll(stk, "\t", " ")
+	// log.Printf("tryPutIdleConn true - pconn=%p id=%d cacheKey=%s stack=%s\n", pconn, pconn.debugID, pconn.cacheKey.String(), stk)
+	log.Printf("tryPutIdleConn true - pconn=%p id=%d cacheKey=%s\n", pconn, pconn.debugID, pconn.cacheKey.String())
 	t.idleConn[key] = append(idles, pconn)
 	t.idleLRU.add(pconn)
 	if t.MaxIdleConns != 0 && t.idleLRU.len() > t.MaxIdleConns {
@@ -1574,7 +1597,11 @@ func (t *Transport) queueForDial(w *wantConn) {
 		if t.connsPerHost == nil {
 			t.connsPerHost = make(map[connectMethodKey]int)
 		}
+		log.Printf("queueForDial - connsPerHost=%d, inc to %d\n", n, n+1)
 		t.connsPerHost[w.key] = n + 1
+		// Debug: reflect the increment in an atomic counter and print it.
+		total := atomic.AddInt64(&t.debugConnsPerHostTotal, 1)
+		log.Printf("connsPerHost[total] ++ => %d\n", total)
 		t.startDialConnForLocked(w)
 		return
 	}
@@ -1635,7 +1662,9 @@ func (t *Transport) decConnsPerHost(key connectMethodKey) {
 	t.connsPerHostMu.Lock()
 	defer t.connsPerHostMu.Unlock()
 	n := t.connsPerHost[key]
+	log.Printf("about to decConnsPerHost(may startDialConnForLocked) - connsPerHost=%d\n", n)
 	if n == 0 {
+		log.Printf("about to panic, current t.debugConnsPerHostTotal=%d\n", atomic.LoadInt64(&t.debugConnsPerHostTotal))
 		// Shouldn't happen, but if it does, the counting is buggy and could
 		// easily lead to a silent deadlock, so report the problem loudly.
 		panic("net/http: internal error: connCount underflow")
@@ -1668,6 +1697,9 @@ func (t *Transport) decConnsPerHost(key connectMethodKey) {
 	}
 
 	// Otherwise, decrement the recorded count.
+	// Debug: reflect the decrement in an atomic counter and print it.
+	total := atomic.AddInt64(&t.debugConnsPerHostTotal, -1)
+	log.Printf("connsPerHost[total] -- => %d\n", total)
 	if n--; n == 0 {
 		delete(t.connsPerHost, key)
 	} else {
@@ -1742,6 +1774,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 		closech:       make(chan struct{}),
 		writeErrCh:    make(chan error, 1),
 		writeLoopDone: make(chan struct{}),
+		debugID:       atomic.AddUint64(&nextPersistConnID, 1),
 	}
 	trace := httptrace.ContextClientTrace(ctx)
 	wrapErr := func(err error) error {
@@ -1924,7 +1957,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 			// pconn.conn was closed by next (http2configureTransports.upgradeFn).
 			return nil, e.RoundTripErr()
 		}
-		return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: alt}, nil
+		return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: alt, debugID: atomic.AddUint64(&nextPersistConnID, 1)}, nil
 	}
 
 	if s := pconn.tlsState; s != nil && s.NegotiatedProtocolIsMutual && s.NegotiatedProtocol != "" {
@@ -1934,7 +1967,7 @@ func (t *Transport) dialConn(ctx context.Context, cm connectMethod) (pconn *pers
 				// pconn.conn was closed by next (http2configureTransports.upgradeFn).
 				return nil, e.RoundTripErr()
 			}
-			return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: alt}, nil
+			return &persistConn{t: t, cacheKey: pconn.cacheKey, alt: alt, debugID: atomic.AddUint64(&nextPersistConnID, 1)}, nil
 		}
 	}
 
@@ -2060,6 +2093,10 @@ func (k connectMethodKey) String() string {
 	return fmt.Sprintf("%s|%s%s|%s", k.proxy, k.scheme, h1, k.addr)
 }
 
+// nextPersistConnID is a package-level counter used to assign
+// a unique ID to each persistConn instance for debugging.
+var nextPersistConnID uint64
+
 // persistConn wraps a connection, usually a persistent one
 // (but may be used for non-keep-alive requests as well)
 type persistConn struct {
@@ -2103,6 +2140,10 @@ type persistConn struct {
 	// headers on each outbound request before it's written. (the
 	// original Request given to RoundTrip is not modified)
 	mutateHeaderFunc func(Header)
+
+	// debugID is a monotonically increasing identifier for each persistConn
+	// instance, used to distinguish reused memory addresses in logs.
+	debugID uint64
 }
 
 func (pc *persistConn) maxHeaderResponseSize() int64 {
@@ -2358,7 +2399,6 @@ func (pc *persistConn) readLoop() {
 				waitForBodyRead <- false
 				<-eofc // will be closed by deferred call at the end of the function
 				return nil
-
 			},
 			fn: func(err error) error {
 				isEOF := err == io.EOF
@@ -2919,6 +2959,8 @@ func (pc *persistConn) closeLocked(err error) {
 	if pc.closed == nil {
 		pc.closed = err
 		pc.t.decConnsPerHost(pc.cacheKey)
+		log.Printf("closeLocked closed == nil - pconn=%p id=%d cacheKey=%s\n", pc, pc.debugID, pc.cacheKey.String())
+
 		// Close HTTP/1 (pc.alt == nil) connection.
 		// HTTP/2 closes its connection itself.
 		if pc.alt == nil {

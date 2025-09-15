@@ -800,8 +800,14 @@ func (p *http2clientConnPool) getClientConn(req *Request, addr string, dialOnMis
 	}
 	for {
 		p.mu.Lock()
+		var noCachedError bool
 		for _, cc := range p.conns[addr] {
-			if cc.ReserveNewRequest() {
+			canTake, noCached := cc.ReserveNewRequest()
+			if noCached {
+				noCachedError = noCached
+			}
+			if canTake {
+				// if canTake, noCached := cc.ReserveNewRequest() {
 				// When a connection is presented to us by the net/http package,
 				// the GetConn hook has already been called.
 				// Don't call it a second time here.
@@ -815,6 +821,9 @@ func (p *http2clientConnPool) getClientConn(req *Request, addr string, dialOnMis
 		}
 		if !dialOnMiss {
 			p.mu.Unlock()
+			if !noCachedError {
+				return nil, fmt.Errorf("cached error")
+			}
 			return nil, http2ErrNoCachedConn
 		}
 		http2traceGetConn(req, addr)
@@ -828,7 +837,7 @@ func (p *http2clientConnPool) getClientConn(req *Request, addr string, dialOnMis
 		if err != nil {
 			return nil, err
 		}
-		if cc.ReserveNewRequest() {
+		if canTake, _ := cc.ReserveNewRequest(); canTake {
 			return cc, nil
 		}
 	}
@@ -8265,14 +8274,14 @@ func (cc *http2ClientConn) CanTakeNewRequest() bool {
 // ReserveNewRequest is like CanTakeNewRequest but also reserves a
 // concurrent stream in cc. The reservation is decremented on the
 // next call to RoundTrip.
-func (cc *http2ClientConn) ReserveNewRequest() bool {
+func (cc *http2ClientConn) ReserveNewRequest() (bool, bool) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if st := cc.idleStateLocked(); !st.canTakeNewRequest {
-		return false
+		return false, st.noCachedConn
 	}
 	cc.streamsReserved++
-	return true
+	return true, false
 }
 
 // ClientConnState describes the state of a ClientConn.
@@ -8334,6 +8343,7 @@ func (cc *http2ClientConn) State() http2ClientConnState {
 // connection to initiate a new RoundTrip request.
 type http2clientConnIdleState struct {
 	canTakeNewRequest bool
+	noCachedConn      bool
 }
 
 func (cc *http2ClientConn) idleState() http2clientConnIdleState {
@@ -8377,6 +8387,11 @@ func (cc *http2ClientConn) idleStateLocked() (st http2clientConnIdleState) {
 	// goes unreported.
 	if cc.nextStreamID == 1 && cc.streamsReserved == 0 && cc.closed && !cc.closedOnIdle {
 		st.canTakeNewRequest = true
+		st.noCachedConn = true
+	}
+
+	if !st.canTakeNewRequest && (cc.goAway != nil || cc.closed || !cc.closing) {
+		st.noCachedConn = true
 	}
 
 	return
